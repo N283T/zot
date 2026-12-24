@@ -1,5 +1,7 @@
 # zot
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25615873.svg)](https://doi.org/10.5281/zenodo.25615873)
+
 Clean-room MIT **Entropic Sinkhorn Optimal Transport** and **Gromov-Wasserstein** conformational ensemble metrics in Zig 0.17.1, with self-contained Apple Metal GPU acceleration (zero Xcode SDK, zero extra link flags) and pure Lean 4 soundness proofs.
 
 ## Features
