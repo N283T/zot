@@ -15,6 +15,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const commons = @import("zbiokit_commons");
 const metal = @import("metal.zig");
+const cuda = @import("cuda.zig");
 
 const Vec3 = commons.geom.Vec3;
 
@@ -397,6 +398,17 @@ pub fn pairwiseCost(
     metric: Metric,
     metal_ctx: ?*metal.OtContext,
 ) !Matrix {
+    return pairwiseCostWithCuda(allocator, ens_a, ens_b, metric, metal_ctx, null);
+}
+
+pub fn pairwiseCostWithCuda(
+    allocator: Allocator,
+    ens_a: *const Ensemble,
+    ens_b: *const Ensemble,
+    metric: Metric,
+    metal_ctx: ?*metal.OtContext,
+    cuda_ctx: ?*cuda.OtContext,
+) !Matrix {
     if (ens_a.n_atoms != ens_b.n_atoms) return error.AtomCountMismatch;
     const n = ens_a.n_frames;
     const m = ens_b.n_frames;
@@ -441,6 +453,11 @@ pub fn pairwiseCost(
                 ctx.pairwiseDistSq(va, vb, n, m, p_len, data, &diag) catch {
                     computePairwiseDistSqCpu(va, vb, n, m, p_len, data);
                 };
+            } else if (cuda_ctx) |ctx| {
+                var diag: cuda.Diag = .{};
+                ctx.pairwiseDistSq(va, vb, n, m, p_len, data, &diag) catch {
+                    computePairwiseDistSqCpu(va, vb, n, m, p_len, data);
+                };
             } else {
                 computePairwiseDistSqCpu(va, vb, n, m, p_len, data);
             }
@@ -456,6 +473,11 @@ pub fn pairwiseCost(
 
             if (metal_ctx) |ctx| {
                 var diag: metal.Diag = .{};
+                ctx.pairwiseDistSq(xa, xb, n, m, dim, data, &diag) catch {
+                    computePairwiseDistSqCpu(xa, xb, n, m, dim, data);
+                };
+            } else if (cuda_ctx) |ctx| {
+                var diag: cuda.Diag = .{};
                 ctx.pairwiseDistSq(xa, xb, n, m, dim, data, &diag) catch {
                     computePairwiseDistSqCpu(xa, xb, n, m, dim, data);
                 };
