@@ -14,10 +14,13 @@ pub fn build(b: *std.Build) void {
     });
     const commons_mod = commons.module("zbiokit_commons");
 
+    const link_libc = target.result.os.tag == .macos or (target.result.os.tag == .linux and target.result.abi.isGnu());
+
     const lib_mod = b.addModule("zot", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = link_libc,
         .imports = &.{
             .{ .name = "zbiokit_commons", .module = commons_mod },
         },
@@ -27,6 +30,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = link_libc,
         .imports = &.{
             .{ .name = "zot", .module = lib_mod },
             .{ .name = "build_options", .module = options.createModule() },

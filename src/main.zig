@@ -8,6 +8,7 @@ const sinkhorn = zot.sinkhorn;
 const gw = zot.gw;
 const ensemble = zot.ensemble;
 const metal = zot.metal;
+const cuda = zot.cuda;
 
 const usage_text =
     \\zot {s} — entropic Sinkhorn Optimal Transport & Gromov-Wasserstein ensemble metrics
@@ -27,7 +28,7 @@ const usage_text =
     \\  Ensembles:          multi-model .pdb/.cif/.mmcif (optionally .gz/.zst/.lz4), .xtc, .dcd
     \\
     \\OPTIONS:
-    \\  --device auto|metal|cpu         Compute backend (default: auto)
+    \\  --device auto|cuda|metal|cpu    Compute backend (default: auto)
     \\  --eps F                         Entropic regularization strength > 0 (default: 0.1)
     \\  --max-iter N                    Maximum outer iterations (default: 1000 sinkhorn, 500 gw)
     \\  --tol F                         Convergence tolerance (default: 1e-9)
@@ -136,7 +137,7 @@ fn parseArgs(args: []const []const u8) CliConfig {
 
         if (std.mem.eql(u8, a, "--device")) {
             const v = nextVal(args, &i, "--device");
-            cfg.device = sinkhorn.DeviceMode.parse(v) orelse fail("invalid --device '{s}' (expected auto|metal|cpu)", .{v});
+            cfg.device = sinkhorn.DeviceMode.parse(v) orelse fail("invalid --device '{s}' (expected auto|cuda|metal|cpu)", .{v});
         } else if (std.mem.eql(u8, a, "--eps")) {
             const v = nextVal(args, &i, "--eps");
             cfg.eps = std.fmt.parseFloat(f64, v) catch fail("invalid --eps '{s}'", .{v});
@@ -255,10 +256,17 @@ fn runSinkhorn(allocator: std.mem.Allocator, io: std.Io, cfg: CliConfig) !void {
 
     var metal_ctx_opt: ?metal.OtContext = null;
     defer if (metal_ctx_opt) |*c| c.deinit();
+    var cuda_ctx_opt: ?cuda.OtContext = null;
+    defer if (cuda_ctx_opt) |*c| c.deinit();
     if (cfg.device == .metal) {
         var diag: metal.Diag = .{};
         metal_ctx_opt = metal.OtContext.init(&diag) catch |err| {
             fail("Metal initialization failed ({s}): {s}", .{ @errorName(err), diag.message() });
+        };
+    } else if (cfg.device == .cuda) {
+        var diag: cuda.Diag = .{};
+        cuda_ctx_opt = cuda.OtContext.init(&diag) catch |err| {
+            fail("CUDA initialization failed ({s}): {s}", .{ @errorName(err), diag.message() });
         };
     }
 
@@ -296,6 +304,7 @@ fn runSinkhorn(allocator: std.mem.Allocator, io: std.Io, cfg: CliConfig) !void {
             .check_every = cfg.check_every,
             .device = cfg.device,
             .metal_ctx = if (metal_ctx_opt) |*c| c else null,
+            .cuda_ctx = if (cuda_ctx_opt) |*c| c else null,
         }) catch |err| fail("sinkhorn divergence failed: {s}", .{@errorName(err)});
         const ms = elapsedMs(t0, nowNs(io));
 
@@ -338,6 +347,7 @@ fn runSinkhorn(allocator: std.mem.Allocator, io: std.Io, cfg: CliConfig) !void {
             .device = cfg.device,
             .return_plan = cfg.emit_plan_path != null,
             .metal_ctx = if (metal_ctx_opt) |*c| c else null,
+            .cuda_ctx = if (cuda_ctx_opt) |*c| c else null,
         }) catch |err| fail("sinkhorn failed: {s}", .{@errorName(err)});
         defer res.deinit();
         const ms = elapsedMs(t0, nowNs(io));
@@ -403,10 +413,17 @@ fn runGw(allocator: std.mem.Allocator, io: std.Io, cfg: CliConfig) !void {
 
     var metal_ctx_opt: ?metal.OtContext = null;
     defer if (metal_ctx_opt) |*c| c.deinit();
+    var cuda_ctx_opt: ?cuda.OtContext = null;
+    defer if (cuda_ctx_opt) |*c| c.deinit();
     if (cfg.device == .metal) {
         var diag: metal.Diag = .{};
         metal_ctx_opt = metal.OtContext.init(&diag) catch |err| {
             fail("Metal initialization failed ({s}): {s}", .{ @errorName(err), diag.message() });
+        };
+    } else if (cfg.device == .cuda) {
+        var diag: cuda.Diag = .{};
+        cuda_ctx_opt = cuda.OtContext.init(&diag) catch |err| {
+            fail("CUDA initialization failed ({s}): {s}", .{ @errorName(err), diag.message() });
         };
     }
 
@@ -418,6 +435,7 @@ fn runGw(allocator: std.mem.Allocator, io: std.Io, cfg: CliConfig) !void {
         .check_every = cfg.check_every,
         .device = cfg.device,
         .metal_ctx = if (metal_ctx_opt) |*c| c else null,
+        .cuda_ctx = if (cuda_ctx_opt) |*c| c else null,
     }) catch |err| fail("gw failed: {s}", .{@errorName(err)});
     defer res.deinit();
     const ms = elapsedMs(t0, nowNs(io));
@@ -489,13 +507,21 @@ fn runEnsemble(allocator: std.mem.Allocator, io: std.Io, cfg: CliConfig) !void {
 
     var metal_ctx_opt: ?metal.OtContext = null;
     defer if (metal_ctx_opt) |*c| c.deinit();
+    var cuda_ctx_opt: ?cuda.OtContext = null;
+    defer if (cuda_ctx_opt) |*c| c.deinit();
     if (cfg.device == .metal) {
         var diag: metal.Diag = .{};
         metal_ctx_opt = metal.OtContext.init(&diag) catch |err| {
             fail("Metal initialization failed ({s}): {s}", .{ @errorName(err), diag.message() });
         };
+    } else if (cfg.device == .cuda) {
+        var diag: cuda.Diag = .{};
+        cuda_ctx_opt = cuda.OtContext.init(&diag) catch |err| {
+            fail("CUDA initialization failed ({s}): {s}", .{ @errorName(err), diag.message() });
+        };
     }
     const mctx = if (metal_ctx_opt) |*c| c else null;
+    const cctx = if (cuda_ctx_opt) |*c| c else null;
 
     const do_sinkhorn = (cfg.ens_mode == .sinkhorn or cfg.ens_mode == .both);
     const do_gw = (cfg.ens_mode == .gw or cfg.ens_mode == .both);
@@ -512,15 +538,15 @@ fn runEnsemble(allocator: std.mem.Allocator, io: std.Io, cfg: CliConfig) !void {
     var dev_used: sinkhorn.DeviceUsed = .cpu;
 
     if (do_sinkhorn) {
-        var c_ab = ensemble.pairwiseCost(allocator, &e1, &e2, cfg.metric, mctx) catch |err| {
+        var c_ab = ensemble.pairwiseCostWithCuda(allocator, &e1, &e2, cfg.metric, mctx, cctx) catch |err| {
             fail("computing cross-ensemble cost ({s}): {s} (hint: use --mode gw if atom counts differ)", .{ cfg.metric.name(), @errorName(err) });
         };
         defer c_ab.deinit();
 
         if (cfg.divergence) {
-            var c_aa = try ensemble.pairwiseCost(allocator, &e1, &e1, cfg.metric, mctx);
+            var c_aa = try ensemble.pairwiseCostWithCuda(allocator, &e1, &e1, cfg.metric, mctx, cctx);
             defer c_aa.deinit();
-            var c_bb = try ensemble.pairwiseCost(allocator, &e2, &e2, cfg.metric, mctx);
+            var c_bb = try ensemble.pairwiseCostWithCuda(allocator, &e2, &e2, cfg.metric, mctx, cctx);
             defer c_bb.deinit();
 
             const div = try sinkhorn.divergence(allocator, a, b, c_ab.data, c_aa.data, c_bb.data, .{
@@ -530,6 +556,7 @@ fn runEnsemble(allocator: std.mem.Allocator, io: std.Io, cfg: CliConfig) !void {
                 .check_every = cfg.check_every,
                 .device = cfg.device,
                 .metal_ctx = mctx,
+                .cuda_ctx = cctx,
             });
             sink_cost = div.ot_ab;
             sink_div = div.divergence;
@@ -544,6 +571,7 @@ fn runEnsemble(allocator: std.mem.Allocator, io: std.Io, cfg: CliConfig) !void {
                 .device = cfg.device,
                 .return_plan = cfg.emit_plan_path != null and !do_gw,
                 .metal_ctx = mctx,
+                .cuda_ctx = cctx,
             });
             defer sres.deinit();
             sink_cost = sres.cost;
@@ -555,9 +583,9 @@ fn runEnsemble(allocator: std.mem.Allocator, io: std.Io, cfg: CliConfig) !void {
     }
 
     if (do_gw) {
-        var c1 = try ensemble.pairwiseCost(allocator, &e1, &e1, cfg.metric, mctx);
+        var c1 = try ensemble.pairwiseCostWithCuda(allocator, &e1, &e1, cfg.metric, mctx, cctx);
         defer c1.deinit();
-        var c2 = try ensemble.pairwiseCost(allocator, &e2, &e2, cfg.metric, mctx);
+        var c2 = try ensemble.pairwiseCostWithCuda(allocator, &e2, &e2, cfg.metric, mctx, cctx);
         defer c2.deinit();
 
         var gres = try gw.solve(allocator, c1.data, c1.rows, c2.data, c2.rows, a, b, .{
@@ -567,6 +595,7 @@ fn runEnsemble(allocator: std.mem.Allocator, io: std.Io, cfg: CliConfig) !void {
             .check_every = cfg.check_every,
             .device = cfg.device,
             .metal_ctx = mctx,
+            .cuda_ctx = cctx,
         });
         defer gres.deinit();
         gw_dist = gres.gw_dist;

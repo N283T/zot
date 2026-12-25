@@ -17,15 +17,18 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const metal = @import("metal.zig");
+const cuda = @import("cuda.zig");
 
 pub const DeviceMode = enum {
     auto,
     metal,
+    cuda,
     cpu,
 
     pub fn parse(s: []const u8) ?DeviceMode {
         if (std.mem.eql(u8, s, "auto")) return .auto;
         if (std.mem.eql(u8, s, "metal")) return .metal;
+        if (std.mem.eql(u8, s, "cuda")) return .cuda;
         if (std.mem.eql(u8, s, "cpu")) return .cpu;
         return null;
     }
@@ -34,11 +37,13 @@ pub const DeviceMode = enum {
 pub const DeviceUsed = enum {
     cpu,
     metal,
+    cuda,
 
     pub fn name(self: DeviceUsed) []const u8 {
         return switch (self) {
             .cpu => "cpu",
             .metal => "metal",
+            .cuda => "cuda",
         };
     }
 };
@@ -61,7 +66,8 @@ pub const Error = error{
     InvalidWeights,
     NonFiniteInput,
     MetalUnavailable,
-} || Allocator.Error || metal.Error;
+    CudaUnavailable,
+} || Allocator.Error || metal.Error || cuda.Error;
 
 pub const Options = struct {
     eps: f64 = 0.1,
@@ -72,6 +78,8 @@ pub const Options = struct {
     return_plan: bool = true,
     /// Optional pre-initialized Metal context to amortize shader compilation across calls.
     metal_ctx: ?*metal.OtContext = null,
+    /// Optional pre-initialized CUDA context to amortize NVRTC/PTX loading across calls.
+    cuda_ctx: ?*cuda.OtContext = null,
 };
 
 pub const Result = struct {
@@ -154,12 +162,21 @@ pub fn solve(
     const n = a.len;
     const m = b.len;
     const use_metal: bool = switch (opts.device) {
-        .cpu => false,
+        .cpu, .cuda => false,
         .metal => blk: {
             if (comptime !metal.enabled) return error.MetalUnavailable;
             break :blk true;
         },
         .auto => (comptime metal.enabled) and (n * m >= (if (opts.metal_ctx != null) auto_metal_min_elements else auto_metal_min_elements_cold)),
+    };
+
+    const use_cuda: bool = switch (opts.device) {
+        .cpu, .metal => false,
+        .cuda => blk: {
+            if (comptime !cuda.enabled) return error.CudaUnavailable;
+            break :blk true;
+        },
+        .auto => !use_metal and (comptime cuda.enabled) and (n * m >= (if (opts.cuda_ctx != null) auto_metal_min_elements else auto_metal_min_elements_cold)),
     };
 
     if (use_metal) {
@@ -173,6 +190,19 @@ pub fn solve(
         };
         defer ctx.deinit();
         return solveMetalWithCtx(allocator, &ctx, a, b, cost, opts);
+    }
+
+    if (use_cuda) {
+        if (opts.cuda_ctx) |ctx| {
+            return solveCudaWithCtx(allocator, ctx, a, b, cost, opts);
+        }
+        var diag: cuda.Diag = .{};
+        var ctx = cuda.OtContext.init(&diag) catch |err| {
+            if (opts.device == .cuda) return err;
+            return solveCpu(allocator, a, b, cost, opts);
+        };
+        defer ctx.deinit();
+        return solveCudaWithCtx(allocator, &ctx, a, b, cost, opts);
     }
 
     return solveCpu(allocator, a, b, cost, opts);
@@ -618,6 +648,210 @@ pub fn solveMetalWithCtx(
     };
 }
 
+/// NVIDIA CUDA GPU FP32 log-domain stabilized Sinkhorn-Knopp.
+/// Keeps all matrices and dual potentials resident in VRAM across `check_every`
+/// iterations, downloading only the `n`-element row error vector per check.
+pub fn solveCudaWithCtx(
+    allocator: Allocator,
+    ctx: *cuda.OtContext,
+    a: []const f64,
+    b: []const f64,
+    cost: []const f64,
+    opts: Options,
+) Error!Result {
+    if (comptime !cuda.enabled) return error.CudaUnavailable;
+    try validateInputs(a, b, cost, opts.eps);
+
+    const n = a.len;
+    const m = b.len;
+    const nm = n * m;
+    const eps: f64 = opts.eps;
+    const inv_eps_f32: f32 = @floatCast(1.0 / eps);
+    const check_every = @max(@as(usize, 1), opts.check_every);
+
+    var diag: cuda.Diag = .{};
+    try ctx.makeCurrent(&diag);
+
+    const b_cost = try ctx.allocBuffer(nm * @sizeOf(f32), &diag);
+    defer b_cost.deinit();
+    const b_mr = try ctx.allocBuffer(nm * @sizeOf(f32), &diag);
+    defer b_mr.deinit();
+    const b_mr_t = try ctx.allocBuffer(nm * @sizeOf(f32), &diag);
+    defer b_mr_t.deinit();
+    const b_u = try ctx.allocBuffer(n * @sizeOf(f32), &diag);
+    defer b_u.deinit();
+    const b_v = try ctx.allocBuffer(m * @sizeOf(f32), &diag);
+    defer b_v.deinit();
+    const b_log_a = try ctx.allocBuffer(n * @sizeOf(f32), &diag);
+    defer b_log_a.deinit();
+    const b_log_b = try ctx.allocBuffer(m * @sizeOf(f32), &diag);
+    defer b_log_b.deinit();
+    const b_a = try ctx.allocBuffer(n * @sizeOf(f32), &diag);
+    defer b_a.deinit();
+    const b_row_err = try ctx.allocBuffer(n * @sizeOf(f32), &diag);
+    defer b_row_err.deinit();
+    const b_row_cost = try ctx.allocBuffer(n * @sizeOf(f32), &diag);
+    defer b_row_cost.deinit();
+    const b_row_ent = try ctx.allocBuffer(n * @sizeOf(f32), &diag);
+    defer b_row_ent.deinit();
+    const plan_bytes = if (opts.return_plan) nm * @sizeOf(f32) else 16;
+    const b_plan = try ctx.allocBuffer(plan_bytes, &diag);
+    defer b_plan.deinit();
+
+    // Host staging buffers for upload/download.
+    const h_cost = try allocator.alloc(f32, nm);
+    defer allocator.free(h_cost);
+    for (cost, 0..) |val, idx| h_cost[idx] = @floatCast(val);
+
+    const h_u = try allocator.alloc(f32, n);
+    defer allocator.free(h_u);
+    const h_a = try allocator.alloc(f32, n);
+    defer allocator.free(h_a);
+    const h_la = try allocator.alloc(f32, n);
+    defer allocator.free(h_la);
+    for (a, 0..) |ai, i| {
+        h_a[i] = @floatCast(ai);
+        if (ai > 0.0) {
+            h_la[i] = @floatCast(@log(ai));
+            h_u[i] = 0.0;
+        } else {
+            h_la[i] = -std.math.inf(f32);
+            h_u[i] = -std.math.inf(f32);
+        }
+    }
+
+    const h_v = try allocator.alloc(f32, m);
+    defer allocator.free(h_v);
+    const h_lb = try allocator.alloc(f32, m);
+    defer allocator.free(h_lb);
+    for (b, 0..) |bj, j| {
+        if (bj > 0.0) {
+            h_lb[j] = @floatCast(@log(bj));
+            h_v[j] = 0.0;
+        } else {
+            h_lb[j] = -std.math.inf(f32);
+            h_v[j] = -std.math.inf(f32);
+        }
+    }
+
+    try ctx.upload(b_cost, h_cost, &diag);
+    try ctx.upload(b_u, h_u, &diag);
+    try ctx.upload(b_a, h_a, &diag);
+    try ctx.upload(b_log_a, h_la, &diag);
+    try ctx.upload(b_v, h_v, &diag);
+    try ctx.upload(b_log_b, h_lb, &diag);
+
+    const n_u32: u32 = @intCast(n);
+    const m_u32: u32 = @intCast(m);
+    const nm_u32: u32 = @intCast(nm);
+
+    try ctx.launchScaleNegInvEps(b_cost, b_mr, inv_eps_f32, nm_u32, &diag);
+    try ctx.launchTranspose(b_mr, b_mr_t, n_u32, m_u32, &diag);
+
+    const h_row_err = try allocator.alloc(f32, n);
+    defer allocator.free(h_row_err);
+
+    var iterations: usize = 0;
+    var converged = false;
+    var marginal_err: f64 = std.math.inf(f64);
+
+    while (iterations < opts.max_iter) {
+        const steps = @min(check_every, opts.max_iter - iterations);
+        for (0..steps) |_| {
+            try ctx.launchRowLse(b_mr, b_v, b_log_a, b_u, n_u32, m_u32, &diag);
+            try ctx.launchColLse(b_mr_t, b_u, b_log_b, b_v, n_u32, m_u32, &diag);
+        }
+        try ctx.launchRowErr(b_mr, b_u, b_v, b_a, b_row_err, n_u32, m_u32, &diag);
+        try ctx.download(h_row_err, b_row_err, &diag);
+        try ctx.sync(&diag);
+
+        iterations += steps;
+        var max_e: f64 = 0.0;
+        for (h_row_err) |e| {
+            if (e > max_e) max_e = @floatCast(e);
+        }
+        marginal_err = max_e;
+        if (marginal_err <= opts.tol) {
+            converged = true;
+            break;
+        }
+    }
+
+    const write_plan_u32: u32 = if (opts.return_plan) 1 else 0;
+    try ctx.launchPlanCost(b_cost, b_mr, b_u, b_v, b_plan, b_row_cost, b_row_ent, n_u32, m_u32, write_plan_u32, &diag);
+
+    const h_rc = try allocator.alloc(f32, n);
+    defer allocator.free(h_rc);
+    const h_re = try allocator.alloc(f32, n);
+    defer allocator.free(h_re);
+    try ctx.download(h_rc, b_row_cost, &diag);
+    try ctx.download(h_re, b_row_ent, &diag);
+    try ctx.download(h_u, b_u, &diag);
+    try ctx.download(h_v, b_v, &diag);
+
+    const h_plan_f32: ?[]f32 = if (opts.return_plan) try allocator.alloc(f32, nm) else null;
+    defer if (h_plan_f32) |pf| allocator.free(pf);
+    if (h_plan_f32) |pf| try ctx.download(pf, b_plan, &diag);
+
+    try ctx.sync(&diag);
+
+    var ot_cost: f64 = 0.0;
+    var ent_sum: f64 = 0.0;
+    for (0..n) |i| {
+        ot_cost += @floatCast(h_rc[i]);
+        ent_sum += @floatCast(h_re[i]);
+    }
+
+    const u = try allocator.alloc(f64, n);
+    errdefer allocator.free(u);
+    const v = try allocator.alloc(f64, m);
+    errdefer allocator.free(v);
+    for (0..n) |i| u[i] = @floatCast(h_u[i]);
+    for (0..m) |j| v[j] = @floatCast(h_v[j]);
+
+    var dual_cost: f64 = 0.0;
+    for (0..n) |i| {
+        if (a[i] > 0.0 and std.math.isFinite(u[i])) dual_cost += a[i] * u[i];
+    }
+    for (0..m) |j| {
+        if (b[j] > 0.0 and std.math.isFinite(v[j])) dual_cost += b[j] * v[j];
+    }
+    dual_cost *= eps;
+
+    var sum_a_loga: f64 = 0.0;
+    var sum_b_logb: f64 = 0.0;
+    for (a) |ai| {
+        if (ai > 0.0) sum_a_loga += ai * @log(ai);
+    }
+    for (b) |bj| {
+        if (bj > 0.0) sum_b_logb += bj * @log(bj);
+    }
+    const kl_sum = (ent_sum + 1.0) - sum_a_loga - sum_b_logb;
+
+    const plan: ?[]f64 = if (h_plan_f32) |pf| blk: {
+        const p = try allocator.alloc(f64, nm);
+        for (0..nm) |idx| p[idx] = @floatCast(pf[idx]);
+        break :blk p;
+    } else null;
+
+    return .{
+        .allocator = allocator,
+        .n_rows = n,
+        .n_cols = m,
+        .cost = ot_cost,
+        .reg_cost = ot_cost + eps * ent_sum,
+        .kl_cost = ot_cost + eps * kl_sum,
+        .dual_cost = dual_cost,
+        .iterations = iterations,
+        .converged = converged,
+        .marginal_err = marginal_err,
+        .device_used = .cuda,
+        .plan = plan,
+        .u = u,
+        .v = v,
+    };
+}
+
 /// Debiased Sinkhorn divergence:
 ///   `S_eps(a, b) = OT_eps(a, b) - 0.5 * OT_eps(a, a) - 0.5 * OT_eps(b, b)`.
 pub fn divergence(
@@ -731,6 +965,34 @@ test "sinkhorn Metal GPU matches CPU FP64" {
     defer cpu.deinit();
     var gpu = solve(alloc, a, b, cost, .{ .eps = 0.05, .tol = 1e-5, .max_iter = 2000, .device = .metal }) catch |err| {
         if (err == error.MetalUnavailable) return error.SkipZigTest;
+        return err;
+    };
+    defer gpu.deinit();
+
+    try std.testing.expectApproxEqAbs(cpu.cost, gpu.cost, 1e-4);
+}
+
+test "sinkhorn CUDA GPU matches CPU FP64" {
+    if (comptime !cuda.enabled) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const n: usize = 64;
+    const a = try uniformWeights(alloc, n);
+    defer alloc.free(a);
+    const b = try uniformWeights(alloc, n);
+    defer alloc.free(b);
+    const cost = try alloc.alloc(f64, n * n);
+    defer alloc.free(cost);
+    for (0..n) |i| {
+        for (0..n) |j| {
+            const dx: f64 = @floatFromInt(@as(isize, @intCast(i)) - @as(isize, @intCast(j)));
+            cost[i * n + j] = (dx * dx) / @as(f64, @floatFromInt(n * n));
+        }
+    }
+
+    var cpu = try solveCpu(alloc, a, b, cost, .{ .eps = 0.05, .tol = 1e-9, .max_iter = 2000 });
+    defer cpu.deinit();
+    var gpu = solve(alloc, a, b, cost, .{ .eps = 0.05, .tol = 1e-5, .max_iter = 2000, .device = .cuda }) catch |err| {
+        if (err == error.CudaUnavailable) return error.SkipZigTest;
         return err;
     };
     defer gpu.deinit();
