@@ -387,6 +387,79 @@ extern "C" __global__ void gw_plan_and_diff(
     }
 }
 
+extern "C" __global__ void fgw_cost_combine(
+    const float *__restrict__ c1_sq_p,
+    const float *__restrict__ c2_sq_q,
+    const float *__restrict__ prod,
+    const float *__restrict__ M,
+    float       *__restrict__ gw_tens,
+    float       *__restrict__ Mr,
+    const float *__restrict__ prev_log_t,
+    unsigned int n,
+    unsigned int m,
+    float alpha,
+    float inv_eps,
+    unsigned int ppa_mode
+) {
+    const unsigned int j = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned int i = blockIdx.y * blockDim.y + threadIdx.y;
+    if (i >= n || j >= m) return;
+    const unsigned long long idx = (unsigned long long)i * (unsigned long long)m + j;
+    const float tens = c1_sq_p[i] + c2_sq_q[j] - 2.0f * prod[idx];
+    const float grad = (1.0f - alpha) * M[idx] + (2.0f * alpha) * tens;
+    gw_tens[idx] = tens;
+    float mr_val = -grad * inv_eps;
+    if (ppa_mode != 0u) {
+        mr_val += prev_log_t[idx];
+    }
+    Mr[idx] = mr_val;
+}
+
+extern "C" __global__ void fgw_plan_and_diff(
+    const float *__restrict__ Mr,
+    const float *__restrict__ u,
+    const float *__restrict__ v,
+    float       *__restrict__ T,
+    float       *__restrict__ log_t_out,
+    float       *__restrict__ row_diff_sq,
+    unsigned int n_rows,
+    unsigned int n_cols,
+    unsigned int write_log_t
+) {
+    const unsigned int row = blockIdx.x;
+    const unsigned int tid = threadIdx.x;
+    const unsigned int tg_n = blockDim.x;
+    if (row >= n_rows) return;
+
+    const float ui = u[row];
+    const float *mr_row = Mr + (unsigned long long)row * (unsigned long long)n_cols;
+    float *t_row = T + (unsigned long long)row * (unsigned long long)n_cols;
+    float *lt_row = log_t_out + (unsigned long long)row * (unsigned long long)n_cols;
+
+    float diff_loc = 0.0f;
+    for (unsigned int j = tid; j < n_cols; j += tg_n) {
+        float vj = v[j];
+        float log_t = (isfinite(ui) && isfinite(vj)) ? (mr_row[j] + ui + vj) : neg_inf_f();
+        float t_new = isfinite(log_t) ? expf(log_t) : 0.0f;
+        float t_old = t_row[j];
+        t_row[j] = t_new;
+        if (write_log_t != 0u) lt_row[j] = log_t;
+        float d = t_new - t_old;
+        diff_loc += d * d;
+    }
+
+    __shared__ float sm_d[TG_SIZE];
+    sm_d[tid] = diff_loc;
+    __syncthreads();
+    for (unsigned int stride = tg_n >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) sm_d[tid] += sm_d[tid + stride];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        row_diff_sq[row] = sm_d[0];
+    }
+}
+
 extern "C" __global__ void pairwise_dist_sq(
     const float *__restrict__ X,
     const float *__restrict__ Y,

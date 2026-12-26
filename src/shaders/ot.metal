@@ -402,6 +402,89 @@ kernel void gw_plan_and_diff(
     }
 }
 
+// Combine FGW pseudo-cost matrix (symmetric square loss):
+// tens[i,j] = c1_sq_p[i] + c2_sq_q[j] - 2.0f * prod[i,j]
+// grad[i,j] = (1.0f - alpha) * M[i,j] + 2.0f * alpha * tens[i,j]
+// PGD (ppa_mode == 0): Mr[i,j] = -grad[i,j] * inv_eps
+// PPA (ppa_mode != 0): Mr[i,j] = -grad[i,j] * inv_eps + prev_log_t[i,j]
+kernel void fgw_cost_combine(
+    device const float* c1_sq_p [[buffer(0)]],
+    device const float* c2_sq_q [[buffer(1)]],
+    device const float* prod [[buffer(2)]],
+    device const float* M [[buffer(3)]],
+    device float* gw_tens [[buffer(4)]],
+    device float* Mr [[buffer(5)]],
+    device const float* prev_log_t [[buffer(6)]],
+    constant uint& n [[buffer(7)]],
+    constant uint& m [[buffer(8)]],
+    constant float& alpha [[buffer(9)]],
+    constant float& inv_eps [[buffer(10)]],
+    constant uint& ppa_mode [[buffer(11)]],
+    uint2 pos [[thread_position_in_grid]]
+) {
+    uint i = pos.y;
+    uint j = pos.x;
+    if (i >= n || j >= m) return;
+    uint64_t idx = uint64_t(i) * uint64_t(m) + j;
+    float tens = c1_sq_p[i] + c2_sq_q[j] - 2.0f * prod[idx];
+    float grad = (1.0f - alpha) * M[idx] + (2.0f * alpha) * tens;
+    gw_tens[idx] = tens;
+    float mr_val = -grad * inv_eps;
+    if (ppa_mode != 0) {
+        mr_val += prev_log_t[idx];
+    }
+    Mr[idx] = mr_val;
+}
+
+// Compute updated FGW plan T[i,j] = exp(Mr[i,j] + u[i] + v[j]), optionally store
+// log_t[i,j] = Mr[i,j] + u[i] + v[j] (for PPA), and reduce row sum of squared
+// differences (T_new - T_old)^2; updates T in place.
+kernel void fgw_plan_and_diff(
+    device const float* Mr [[buffer(0)]],
+    device const float* u [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device float* T [[buffer(3)]],
+    device float* log_t_out [[buffer(4)]],
+    device float* row_diff_sq [[buffer(5)]],
+    constant uint& n_rows [[buffer(6)]],
+    constant uint& n_cols [[buffer(7)]],
+    constant uint& write_log_t [[buffer(8)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_n [[threads_per_threadgroup]]
+) {
+    if (row >= n_rows) return;
+    float ui = u[row];
+    device const float* mr_row = Mr + uint64_t(row) * uint64_t(n_cols);
+    device float* t_row = T + uint64_t(row) * uint64_t(n_cols);
+    device float* lt_row = log_t_out + uint64_t(row) * uint64_t(n_cols);
+
+    float diff_loc = 0.0f;
+    for (uint j = tid; j < n_cols; j += tg_n) {
+        float vj = v[j];
+        float log_t = (isfinite(ui) && isfinite(vj)) ? (mr_row[j] + ui + vj) : -INFINITY;
+        float t_new = isfinite(log_t) ? exp(log_t) : 0.0f;
+        float t_old = t_row[j];
+        t_row[j] = t_new;
+        if (write_log_t != 0) lt_row[j] = log_t;
+        float d = t_new - t_old;
+        diff_loc += d * d;
+    }
+
+    threadgroup float sm_d[TG_SIZE];
+    sm_d[tid] = diff_loc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = tg_n >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            sm_d[tid] += sm_d[tid + stride];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0) {
+        row_diff_sq[row] = sm_d[0];
+    }
+}
+
 // Compute pairwise squared Euclidean distance matrix:
 // D[i, j] = sum_{d=0..dim-1} (X[i * dim + d] - Y[j * dim + d])^2
 kernel void pairwise_dist_sq(

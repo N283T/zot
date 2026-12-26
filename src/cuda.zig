@@ -199,6 +199,8 @@ pub const OtContext = struct {
     fn_gw_matmul: ?CUfunction = null,
     fn_gw_combine: ?CUfunction = null,
     fn_gw_plan_diff: ?CUfunction = null,
+    fn_fgw_combine: ?CUfunction = null,
+    fn_fgw_plan_diff: ?CUfunction = null,
     fn_pairwise_dist_sq: ?CUfunction = null,
     cc_major: c_int = 0,
     cc_minor: c_int = 0,
@@ -288,6 +290,8 @@ pub const OtContext = struct {
             .fn_gw_matmul = try getFunc(r, module.?, "gw_cost_matmul", diag),
             .fn_gw_combine = try getFunc(r, module.?, "gw_cost_combine", diag),
             .fn_gw_plan_diff = try getFunc(r, module.?, "gw_plan_and_diff", diag),
+            .fn_fgw_combine = try getFunc(r, module.?, "fgw_cost_combine", diag),
+            .fn_fgw_plan_diff = try getFunc(r, module.?, "fgw_plan_and_diff", diag),
             .fn_pairwise_dist_sq = try getFunc(r, module.?, "pairwise_dist_sq", diag),
             .cc_major = cc_major,
             .cc_minor = cc_minor,
@@ -532,6 +536,66 @@ pub const OtContext = struct {
         var nc = n_cols;
         var args = [_]?*anyopaque{ &p_cost, &p_mr, &p_u, &p_v, &p_t, &p_rl, &p_rd, &nr, &nc };
         try self.launch(self.fn_gw_plan_diff.?, n_rows, 1, 256, 1, &args, diag);
+    }
+
+    pub fn launchFgwCombine(
+        self: *const OtContext,
+        c1p_buf: Buffer,
+        c2q_buf: Buffer,
+        prod_buf: Buffer,
+        m_buf: Buffer,
+        gw_tens_buf: Buffer,
+        mr_buf: Buffer,
+        prev_log_t_buf: Buffer,
+        n: u32,
+        m: u32,
+        alpha: f32,
+        inv_eps: f32,
+        ppa_mode: u32,
+        diag: *Diag,
+    ) Error!void {
+        var p_c1p = c1p_buf.ptr;
+        var p_c2q = c2q_buf.ptr;
+        var p_prod = prod_buf.ptr;
+        var p_m = m_buf.ptr;
+        var p_tens = gw_tens_buf.ptr;
+        var p_mr = mr_buf.ptr;
+        var p_plt = prev_log_t_buf.ptr;
+        var nv = n;
+        var mv = m;
+        var av = alpha;
+        var ie = inv_eps;
+        var pm = ppa_mode;
+        var args = [_]?*anyopaque{ &p_c1p, &p_c2q, &p_prod, &p_m, &p_tens, &p_mr, &p_plt, &nv, &mv, &av, &ie, &pm };
+        const gx: c_uint = @intCast((@as(usize, m) + 15) / 16);
+        const gy: c_uint = @intCast((@as(usize, n) + 15) / 16);
+        try self.launch(self.fn_fgw_combine.?, gx, gy, 16, 16, &args, diag);
+    }
+
+    pub fn launchFgwPlanDiff(
+        self: *const OtContext,
+        mr_buf: Buffer,
+        u_buf: Buffer,
+        v_buf: Buffer,
+        t_buf: Buffer,
+        log_t_buf: Buffer,
+        row_diff_buf: Buffer,
+        n_rows: u32,
+        n_cols: u32,
+        write_log_t: u32,
+        diag: *Diag,
+    ) Error!void {
+        var p_mr = mr_buf.ptr;
+        var p_u = u_buf.ptr;
+        var p_v = v_buf.ptr;
+        var p_t = t_buf.ptr;
+        var p_lt = log_t_buf.ptr;
+        var p_rd = row_diff_buf.ptr;
+        var nr = n_rows;
+        var nc = n_cols;
+        var wlt = write_log_t;
+        var args = [_]?*anyopaque{ &p_mr, &p_u, &p_v, &p_t, &p_lt, &p_rd, &nr, &nc, &wlt };
+        try self.launch(self.fn_fgw_plan_diff.?, n_rows, 1, 256, 1, &args, diag);
     }
 
     /// Compute pairwise squared Euclidean distances on CUDA GPU.

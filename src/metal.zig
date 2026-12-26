@@ -410,6 +410,8 @@ pub const OtContext = struct {
     p_gw_matmul: Pipeline,
     p_gw_combine: Pipeline,
     p_gw_plan_diff: Pipeline,
+    p_fgw_combine: Pipeline,
+    p_fgw_plan_diff: Pipeline,
     p_pairwise_dist_sq: Pipeline,
 
     pub fn init(diag: *Diag) Error!OtContext {
@@ -434,6 +436,10 @@ pub const OtContext = struct {
         errdefer p_gw_combine.deinit();
         const p_gw_plan_diff = try dev.pipeline("gw_plan_and_diff", diag);
         errdefer p_gw_plan_diff.deinit();
+        const p_fgw_combine = try dev.pipeline("fgw_cost_combine", diag);
+        errdefer p_fgw_combine.deinit();
+        const p_fgw_plan_diff = try dev.pipeline("fgw_plan_and_diff", diag);
+        errdefer p_fgw_plan_diff.deinit();
         const p_pairwise_dist_sq = try dev.pipeline("pairwise_dist_sq", diag);
         errdefer p_pairwise_dist_sq.deinit();
 
@@ -448,12 +454,16 @@ pub const OtContext = struct {
             .p_gw_matmul = p_gw_matmul,
             .p_gw_combine = p_gw_combine,
             .p_gw_plan_diff = p_gw_plan_diff,
+            .p_fgw_combine = p_fgw_combine,
+            .p_fgw_plan_diff = p_fgw_plan_diff,
             .p_pairwise_dist_sq = p_pairwise_dist_sq,
         };
     }
 
     pub fn deinit(self: *OtContext) void {
         self.p_pairwise_dist_sq.deinit();
+        self.p_fgw_plan_diff.deinit();
+        self.p_fgw_combine.deinit();
         self.p_gw_plan_diff.deinit();
         self.p_gw_combine.deinit();
         self.p_gw_matmul.deinit();
