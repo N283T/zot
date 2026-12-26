@@ -547,23 +547,26 @@ const CachedCloud = struct {
 };
 
 fn getOrLoadCloud(
-    cache: *std.StringHashMap(CachedCloud),
+    cache: *std.StringHashMap(*CachedCloud),
     allocator: std.mem.Allocator,
     io: std.Io,
     path: []const u8,
     normalize_dist: bool,
 ) !*const CachedCloud {
-    if (cache.getPtr(path)) |ptr| return ptr;
+    if (cache.get(path)) |ptr| return ptr;
     var cloud = fgw.loadPointCloud(allocator, io, path) catch |err| {
         fail("loading point cloud '{s}': {s}", .{ path, @errorName(err) });
     };
     errdefer cloud.deinit();
     const dist = try fgw.buildDistanceMatrix(allocator, cloud.coords, cloud.n_points, normalize_dist);
     errdefer allocator.free(dist);
+    const entry = try allocator.create(CachedCloud);
+    errdefer allocator.destroy(entry);
+    entry.* = .{ .cloud = cloud, .dist = dist, .allocator = allocator };
     const key = try allocator.dupe(u8, path);
     errdefer allocator.free(key);
-    try cache.put(key, .{ .cloud = cloud, .dist = dist, .allocator = allocator });
-    return cache.getPtr(key).?;
+    try cache.put(key, entry);
+    return entry;
 }
 
 fn runFgwPairs(
@@ -595,12 +598,13 @@ fn runFgwPairs(
         eps: ?f64 = null,
     };
 
-    var cloud_cache = std.StringHashMap(CachedCloud).init(allocator);
+    var cloud_cache = std.StringHashMap(*CachedCloud).init(allocator);
     defer {
         var cit = cloud_cache.iterator();
         while (cit.next()) |entry| {
             allocator.free(entry.key_ptr.*);
-            entry.value_ptr.deinit();
+            entry.value_ptr.*.deinit();
+            allocator.destroy(entry.value_ptr.*);
         }
         cloud_cache.deinit();
     }
@@ -651,6 +655,10 @@ fn runFgwPairs(
 
             if (row.m) |mp| {
                 owned_m_mat = ensemble.loadMatrix(allocator, io, mp) catch |err| fail("loading m '{s}': {s}", .{ mp, @errorName(err) });
+                if (owned_m_mat.?.rows != n_val or owned_m_mat.?.cols != m_val) {
+                    fail("pair #{d}: feature matrix '{s}' shape ({d}x{d}) does not match ({d}x{d})", .{ pair_idx, mp, owned_m_mat.?.rows, owned_m_mat.?.cols, n_val, m_val });
+                }
+                if (cfg.normalize_feat) scaleByMax(owned_m_mat.?.data);
                 m_slice = owned_m_mat.?.data;
             } else {
                 if (pc1.cloud.n_features != pc2.cloud.n_features) {
@@ -1210,4 +1218,202 @@ test "parseArgs parses sinkhorn, gw, and ensemble commands" {
     try std.testing.expectEqual(fgw.FeatureMetric.euclidean, c4.feat_metric);
     try std.testing.expectEqual(sinkhorn.DeviceMode.metal, c4.device);
     try std.testing.expect(c4.json);
+}
+
+test "runFgwPairs: cloud_cache survives >= 64 unique clouds (rehashes) and matches single-pair FGW" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(tmp_root);
+
+    // Create 72 unique point-cloud CSV files with varying sizes (4..6 points) and distinct
+    // coordinates/features so multiple StringHashMap rehashes occur mid-pair during --pairs.
+    const n_clouds: usize = 72;
+    const cloud_paths = try alloc.alloc([]u8, n_clouds);
+    defer {
+        for (cloud_paths) |p| alloc.free(p);
+        alloc.free(cloud_paths);
+    }
+
+    for (0..n_clouds) |ci| {
+        const rel_name = try std.fmt.allocPrint(alloc, "cloud_{d:0>3}.csv", .{ci});
+        defer alloc.free(rel_name);
+        cloud_paths[ci] = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ tmp_root, rel_name });
+
+        var csv_buf: std.Io.Writer.Allocating = .init(alloc);
+        defer csv_buf.deinit();
+        const w = &csv_buf.writer;
+        try w.writeAll("x,y,z,f0,f1\n");
+        const n_pts: usize = 4 + (ci % 3);
+        const cf: f64 = @floatFromInt(ci);
+        for (0..n_pts) |pi| {
+            const pf: f64 = @floatFromInt(pi);
+            const x = 0.5 * pf + 0.13 * @sin(cf + pf);
+            const y = 0.7 * @cos(0.3 * cf + pf);
+            const z = 0.4 * pf * pf + 0.05 * cf;
+            const f0 = 1.0 + 0.2 * pf + 0.07 * cf;
+            const f1 = -0.5 + 0.3 * @sin(cf * 0.5 + pf);
+            try w.print("{d:.6},{d:.6},{d:.6},{d:.6},{d:.6}\n", .{ x, y, z, f0, f1 });
+        }
+        try tmp.dir.writeFile(io, .{ .sub_path = rel_name, .data = csv_buf.written() });
+    }
+
+    // Write an explicit feature cost matrix (4x5) for cloud_0 (4 pts) vs cloud_1 (5 pts)
+    // to also verify --normalize-feat applies when explicit `m` is given with `p1`/`p2`.
+    const explicit_m_path = try std.fmt.allocPrint(alloc, "{s}/explicit_m.csv", .{tmp_root});
+    defer alloc.free(explicit_m_path);
+    {
+        var m_buf: std.Io.Writer.Allocating = .init(alloc);
+        defer m_buf.deinit();
+        const mw = &m_buf.writer;
+        for (0..4) |r| {
+            for (0..5) |c| {
+                if (c > 0) try mw.writeByte(',');
+                const val = 10.0 + @as(f64, @floatFromInt(r * 5 + c));
+                try mw.print("{d:.6}", .{val});
+            }
+            try mw.writeByte('\n');
+        }
+        try tmp.dir.writeFile(io, .{ .sub_path = "explicit_m.csv", .data = m_buf.written() });
+    }
+
+    const PairSpec = struct {
+        id: []const u8,
+        p1: []const u8,
+        p2: []const u8,
+        m: ?[]const u8 = null,
+    };
+
+    var specs: std.ArrayList(PairSpec) = .empty;
+    defer {
+        for (specs.items) |sp| alloc.free(sp.id);
+        specs.deinit(alloc);
+    }
+
+    // 36 disjoint pairs touching all 72 unique clouds (forces rehashes across 8/16/32/64 buckets).
+    for (0..n_clouds / 2) |pi| {
+        try specs.append(alloc, .{
+            .id = try std.fmt.allocPrint(alloc, "disjoint_{d:0>2}", .{pi}),
+            .p1 = cloud_paths[2 * pi],
+            .p2 = cloud_paths[2 * pi + 1],
+        });
+    }
+    // Repeat pairs hitting already-cached clouds across opposite ends of the table.
+    try specs.append(alloc, .{
+        .id = try alloc.dupe(u8, "cached_cross_0_71"),
+        .p1 = cloud_paths[0],
+        .p2 = cloud_paths[71],
+    });
+    try specs.append(alloc, .{
+        .id = try alloc.dupe(u8, "cached_cross_15_48"),
+        .p1 = cloud_paths[15],
+        .p2 = cloud_paths[48],
+    });
+    // Point-cloud pair with explicit feature matrix `m` and `--normalize-feat`.
+    try specs.append(alloc, .{
+        .id = try alloc.dupe(u8, "explicit_m_norm"),
+        .p1 = cloud_paths[0],
+        .p2 = cloud_paths[1],
+        .m = explicit_m_path,
+    });
+
+    const pairs_path = try std.fmt.allocPrint(alloc, "{s}/pairs.jsonl", .{tmp_root});
+    defer alloc.free(pairs_path);
+    const batch_out_path = try std.fmt.allocPrint(alloc, "{s}/batch_out.jsonl", .{tmp_root});
+    defer alloc.free(batch_out_path);
+    const single_out_path = try std.fmt.allocPrint(alloc, "{s}/single_out.json", .{tmp_root});
+    defer alloc.free(single_out_path);
+
+    {
+        var manifest: std.Io.Writer.Allocating = .init(alloc);
+        defer manifest.deinit();
+        var jw = jsonl.JsonWriter.init(&manifest.writer);
+        for (specs.items) |sp| {
+            try jw.beginObject();
+            try jw.fieldString("id", sp.id);
+            try jw.fieldString("p1", sp.p1);
+            try jw.fieldString("p2", sp.p2);
+            if (sp.m) |mp| try jw.fieldString("m", mp);
+            try jw.endObject();
+            try manifest.writer.writeByte('\n');
+        }
+        try tmp.dir.writeFile(io, .{ .sub_path = "pairs.jsonl", .data = manifest.written() });
+    }
+
+    const batch_cfg: CliConfig = .{
+        .cmd = .fgw,
+        .device = .cpu,
+        .alpha = 0.4,
+        .eps = 0.08,
+        .solver = .pgd,
+        .pairs_path = pairs_path,
+        .normalize_dist = true,
+        .normalize_feat = true,
+        .max_iter = 200,
+        .tol = 1e-10,
+        .json = true,
+        .out_path = batch_out_path,
+    };
+    try runFgwPairs(alloc, io, batch_cfg, null, null);
+
+    const batch_raw = try commons.io.file.readFileOnce(alloc, io, batch_out_path);
+    defer alloc.free(batch_raw);
+
+    const FgwOutRow = struct {
+        id: ?[]const u8 = null,
+        n: usize,
+        m: usize,
+        fgw_dist: f64,
+        lin_loss: f64,
+        quad_loss: f64,
+    };
+
+    var it = jsonl.LineIterator.init(batch_raw);
+    var row_idx: usize = 0;
+    while (try it.nextTyped(FgwOutRow, alloc)) |parsed_const| {
+        var parsed = parsed_const;
+        defer parsed.deinit();
+        const batch_row = parsed.value;
+        const sp = specs.items[row_idx];
+        try std.testing.expectEqualStrings(sp.id, batch_row.id.?);
+
+        // Compare directly against single-pair `runFgw` for every pair.
+        const single_cfg: CliConfig = .{
+            .cmd = .fgw,
+            .device = .cpu,
+            .alpha = 0.4,
+            .eps = 0.08,
+            .solver = .pgd,
+            .p1_path = sp.p1,
+            .p2_path = sp.p2,
+            .m_path = sp.m,
+            .normalize_dist = true,
+            .normalize_feat = true,
+            .max_iter = 200,
+            .tol = 1e-10,
+            .json = true,
+            .out_path = single_out_path,
+        };
+        try runFgw(alloc, io, single_cfg);
+
+        const single_raw = try commons.io.file.readFileOnce(alloc, io, single_out_path);
+        defer alloc.free(single_raw);
+        var s_it = jsonl.LineIterator.init(single_raw);
+        var s_parsed = (try s_it.nextTyped(FgwOutRow, alloc)).?;
+        defer s_parsed.deinit();
+        const single_row = s_parsed.value;
+
+        try std.testing.expectEqual(single_row.n, batch_row.n);
+        try std.testing.expectEqual(single_row.m, batch_row.m);
+        try std.testing.expectApproxEqAbs(single_row.fgw_dist, batch_row.fgw_dist, 1e-12);
+        try std.testing.expectApproxEqAbs(single_row.lin_loss, batch_row.lin_loss, 1e-12);
+        try std.testing.expectApproxEqAbs(single_row.quad_loss, batch_row.quad_loss, 1e-12);
+
+        row_idx += 1;
+    }
+    try std.testing.expectEqual(specs.items.len, row_idx);
 }
