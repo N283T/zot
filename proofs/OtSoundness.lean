@@ -12,6 +12,10 @@
      under symmetric ground cost.
   4. Gromov-Wasserstein squared-loss relabeling invariance under arbitrary
      bijections of both source and target spaces.
+  5. Fused Gromov-Wasserstein (FGW) soundness: non-negativity, exact boundary
+     reductions (alpha = 0 -> OT, alpha = 1 -> GW), exact domain-swap symmetry,
+     relabeling invariance, convex-combination lower bound, and affinity /
+     convexity / monotonicity in alpha for fixed coupling T.
 -/
 
 namespace ZotSoundness
@@ -386,6 +390,299 @@ theorem gwLoss_relabeling_invariant {n m : Nat}
           finSum_perm σ (fun i => finSum m (fun j => finSum n (fun k => finSum m (fun l =>
             (C1 i k - C2 j l) * (C1 i k - C2 j l) * T i j * T k l))))
 
+/-! ### 5. Fused Gromov-Wasserstein (FGW) soundness theorems -/
+
+def fgwLoss (n m : Nat) (alpha : Rat)
+    (C1 : Fin n → Fin n → Rat) (C2 : Fin m → Fin m → Rat)
+    (M : Fin n → Fin m → Rat) (T : Fin n → Fin m → Rat) : Rat :=
+  (1 - alpha) * transportCost n m T M + alpha * gwLoss n m C1 C2 T
+
+theorem rat_sub_eq_add_neg (a b : Rat) : a - b = a + (-b) :=
+  Rat.sub_eq_add_neg a b
+
+theorem rat_add_neg_cancel (a : Rat) : a + (-a) = 0 := by
+  rw [← Rat.sub_eq_add_neg]
+  exact Rat.sub_self
+
+theorem rat_neg_mul_neg (a b : Rat) : (-a) * (-b) = a * b := by
+  rw [Rat.neg_mul, Rat.mul_neg, Rat.neg_neg]
+
+theorem rat_sub_nonneg_of_le {a b : Rat} (h : a ≤ b) : 0 ≤ b - a := by
+  have h1 : a + (-a) ≤ b + (-a) := (Rat.add_le_add_right (c := -a)).mpr h
+  rw [rat_add_neg_cancel, ← Rat.sub_eq_add_neg] at h1
+  exact h1
+
+theorem rat_le_of_sub_nonneg {a b : Rat} (h : 0 ≤ b - a) : a ≤ b := by
+  have h1 : 0 + a ≤ (b - a) + a := (Rat.add_le_add_right (c := a)).mpr h
+  rw [Rat.zero_add, Rat.sub_eq_add_neg, Rat.add_assoc, Rat.add_comm (-a) a,
+      rat_add_neg_cancel, Rat.add_zero] at h1
+  exact h1
+
+theorem rat_sq_nonneg (x : Rat) : 0 ≤ x * x := by
+  rcases (@Rat.le_total 0 x) with h | h
+  · exact Rat.mul_nonneg h h
+  · have hneg : 0 ≤ -x := by
+      have hsub := rat_sub_nonneg_of_le h
+      rw [Rat.sub_eq_add_neg, Rat.zero_add] at hsub
+      exact hsub
+    rw [← rat_neg_mul_neg x x]
+    exact Rat.mul_nonneg hneg hneg
+
+theorem rat_mul_le_mul_of_nonneg_left {a b c : Rat} (hc : 0 ≤ c) (hab : a ≤ b) :
+    c * a ≤ c * b := by
+  apply rat_le_of_sub_nonneg
+  have hsub : c * b - c * a = c * (b - a) := by
+    rw [Rat.sub_eq_add_neg, Rat.sub_eq_add_neg, Rat.mul_add, Rat.mul_neg]
+  rw [hsub]
+  exact Rat.mul_nonneg hc (rat_sub_nonneg_of_le hab)
+
+theorem rat_add_le_add {a b c d : Rat} (h1 : a ≤ b) (h2 : c ≤ d) :
+    a + c ≤ b + d := by
+  have hab : a + c ≤ b + c := (Rat.add_le_add_right (c := c)).mpr h1
+  have hcd : b + c ≤ b + d := by
+    rw [Rat.add_comm b c, Rat.add_comm b d]
+    exact (Rat.add_le_add_right (c := b)).mpr h2
+  exact Rat.le_trans hab hcd
+
+theorem rat_sub_sq_comm (a b : Rat) : (b - a) * (b - a) = (a - b) * (a - b) := by
+  have hneg : b - a = -(a - b) := by
+    rw [Rat.sub_eq_add_neg, Rat.sub_eq_add_neg, Rat.neg_add, Rat.neg_neg, Rat.add_comm]
+  rw [hneg, rat_neg_mul_neg]
+
+theorem gwLoss_nonneg {n m : Nat}
+    {C1 : Fin n → Fin n → Rat} {C2 : Fin m → Fin m → Rat}
+    {T : Fin n → Fin m → Rat}
+    (hT : ∀ i j, 0 ≤ T i j) :
+    0 ≤ gwLoss n m C1 C2 T := by
+  unfold gwLoss
+  apply finSum_nonneg; intro i
+  apply finSum_nonneg; intro j
+  apply finSum_nonneg; intro k
+  apply finSum_nonneg; intro l
+  exact Rat.mul_nonneg
+    (Rat.mul_nonneg (rat_sq_nonneg (C1 i k - C2 j l)) (hT i j))
+    (hT k l)
+
+theorem fgwLoss_nonneg {n m : Nat}
+    {alpha : Rat} (h0 : 0 ≤ alpha) (h1 : alpha ≤ 1)
+    {C1 : Fin n → Fin n → Rat} {C2 : Fin m → Fin m → Rat}
+    {M T : Fin n → Fin m → Rat}
+    (hM : ∀ i j, 0 ≤ M i j) (hT : ∀ i j, 0 ≤ T i j) :
+    0 ≤ fgwLoss n m alpha C1 C2 M T := by
+  unfold fgwLoss
+  have h1a : 0 ≤ 1 - alpha := rat_sub_nonneg_of_le h1
+  exact Rat.add_nonneg
+    (Rat.mul_nonneg h1a (transport_cost_nonneg hT hM))
+    (Rat.mul_nonneg h0 (gwLoss_nonneg hT))
+
+theorem fgwLoss_alpha_zero {n m : Nat}
+    (C1 : Fin n → Fin n → Rat) (C2 : Fin m → Fin m → Rat)
+    (M T : Fin n → Fin m → Rat) :
+    fgwLoss n m 0 C1 C2 M T = transportCost n m T M := by
+  unfold fgwLoss
+  have h10 : (1 : Rat) - 0 = 1 := by
+    rw [Rat.sub_eq_add_neg, Rat.neg_zero, Rat.add_zero]
+  rw [h10, Rat.one_mul, Rat.zero_mul, Rat.add_zero]
+
+theorem fgwLoss_alpha_one {n m : Nat}
+    (C1 : Fin n → Fin n → Rat) (C2 : Fin m → Fin m → Rat)
+    (M T : Fin n → Fin m → Rat) :
+    fgwLoss n m 1 C1 C2 M T = gwLoss n m C1 C2 T := by
+  unfold fgwLoss
+  have h11 : (1 : Rat) - 1 = 0 := Rat.sub_self
+  rw [h11, Rat.zero_mul, Rat.one_mul, Rat.zero_add]
+
+theorem transportCost_swap_symm {n m : Nat}
+    (T M : Fin n → Fin m → Rat) :
+    transportCost m n (fun j i => T i j) (fun j i => M i j) = transportCost n m T M := by
+  unfold transportCost
+  exact finSum_swap (fun j i => T i j * M i j)
+
+theorem gwLoss_swap_symm {n m : Nat}
+    (C1 : Fin n → Fin n → Rat) (C2 : Fin m → Fin m → Rat)
+    (T : Fin n → Fin m → Rat) :
+    gwLoss m n C2 C1 (fun j i => T i j) = gwLoss n m C1 C2 T := by
+  unfold gwLoss
+  have hinner : ∀ j i,
+      finSum m (fun l => finSum n (fun k =>
+        (C2 j l - C1 i k) * (C2 j l - C1 i k) * T i j * T k l)) =
+      finSum n (fun k => finSum m (fun l =>
+        (C1 i k - C2 j l) * (C1 i k - C2 j l) * T i j * T k l)) := by
+    intro j i
+    rw [finSum_swap]
+    exact finSum_congr (fun k => finSum_congr (fun l => by rw [rat_sub_sq_comm]))
+  calc
+    finSum m (fun j => finSum n (fun i =>
+        finSum m (fun l => finSum n (fun k =>
+          (C2 j l - C1 i k) * (C2 j l - C1 i k) * T i j * T k l))))
+      = finSum m (fun j => finSum n (fun i =>
+        finSum n (fun k => finSum m (fun l =>
+          (C1 i k - C2 j l) * (C1 i k - C2 j l) * T i j * T k l)))) :=
+        finSum_congr (fun j => finSum_congr (fun i => hinner j i))
+    _ = finSum n (fun i => finSum m (fun j =>
+        finSum n (fun k => finSum m (fun l =>
+          (C1 i k - C2 j l) * (C1 i k - C2 j l) * T i j * T k l)))) :=
+        finSum_swap _
+
+theorem fgwLoss_swap_symm {n m : Nat} (alpha : Rat)
+    (C1 : Fin n → Fin n → Rat) (C2 : Fin m → Fin m → Rat)
+    (M T : Fin n → Fin m → Rat) :
+    fgwLoss m n alpha C2 C1 (fun j i => M i j) (fun j i => T i j) =
+    fgwLoss n m alpha C1 C2 M T := by
+  unfold fgwLoss
+  rw [transportCost_swap_symm, gwLoss_swap_symm]
+
+theorem transportCost_relabeling_invariant {n m : Nat}
+    (σ : FinBijection n) (τ : FinBijection m)
+    (T M : Fin n → Fin m → Rat) :
+    transportCost n m
+      (fun i j => T (σ.toFun i) (τ.toFun j))
+      (fun i j => M (σ.toFun i) (τ.toFun j))
+    = transportCost n m T M := by
+  unfold transportCost
+  have step : ∀ i,
+      finSum m (fun j => T (σ.toFun i) (τ.toFun j) * M (σ.toFun i) (τ.toFun j)) =
+      finSum m (fun j => T (σ.toFun i) j * M (σ.toFun i) j) :=
+    fun i => finSum_perm τ (fun j => T (σ.toFun i) j * M (σ.toFun i) j)
+  rw [finSum_congr step]
+  exact finSum_perm σ (fun i => finSum m (fun j => T i j * M i j))
+
+theorem fgwLoss_relabeling_invariant {n m : Nat} (alpha : Rat)
+    (σ : FinBijection n) (τ : FinBijection m)
+    (C1 : Fin n → Fin n → Rat) (C2 : Fin m → Fin m → Rat)
+    (M T : Fin n → Fin m → Rat) :
+    fgwLoss n m alpha
+      (fun i k => C1 (σ.toFun i) (σ.toFun k))
+      (fun j l => C2 (τ.toFun j) (τ.toFun l))
+      (fun i j => M (σ.toFun i) (τ.toFun j))
+      (fun i j => T (σ.toFun i) (τ.toFun j))
+    = fgwLoss n m alpha C1 C2 M T := by
+  unfold fgwLoss
+  rw [transportCost_relabeling_invariant, gwLoss_relabeling_invariant]
+
+theorem fgwLoss_lower_bound {n m : Nat}
+    {alpha ot_star gw_star : Rat}
+    (h0 : 0 ≤ alpha) (h1 : alpha ≤ 1)
+    (C1 : Fin n → Fin n → Rat) (C2 : Fin m → Fin m → Rat)
+    (M T : Fin n → Fin m → Rat)
+    (hot : ot_star ≤ transportCost n m T M)
+    (hgw : gw_star ≤ gwLoss n m C1 C2 T) :
+    (1 - alpha) * ot_star + alpha * gw_star ≤ fgwLoss n m alpha C1 C2 M T := by
+  unfold fgwLoss
+  have h1a : 0 ≤ 1 - alpha := rat_sub_nonneg_of_le h1
+  exact rat_add_le_add
+    (rat_mul_le_mul_of_nonneg_left h1a hot)
+    (rat_mul_le_mul_of_nonneg_left h0 hgw)
+
+theorem rat_fgw_affine_identity (a1 a2 lam L Q : Rat) :
+    (1 - ((1 - lam) * a1 + lam * a2)) * L + ((1 - lam) * a1 + lam * a2) * Q =
+    (1 - lam) * ((1 - a1) * L + a1 * Q) + lam * ((1 - a2) * L + a2 * Q) := by
+  have h1 : 1 - ((1 - lam) * a1 + lam * a2) = (1 - lam) * (1 - a1) + lam * (1 - a2) := by
+    have hsplit : (1 : Rat) = (1 - lam) * 1 + lam * 1 := by
+      rw [Rat.mul_one, Rat.mul_one, Rat.sub_eq_add_neg, Rat.add_assoc,
+          Rat.add_comm (-lam) lam, rat_add_neg_cancel, Rat.add_zero]
+    have hL : (1 - lam) * 1 + -((1 - lam) * a1) = (1 - lam) * (1 - a1) := by
+      rw [Rat.sub_eq_add_neg 1 a1, Rat.mul_add, Rat.mul_neg]
+    have hR : lam * 1 + -(lam * a2) = lam * (1 - a2) := by
+      rw [Rat.sub_eq_add_neg 1 a2, Rat.mul_add, Rat.mul_neg]
+    calc
+      1 - ((1 - lam) * a1 + lam * a2)
+          = 1 + -((1 - lam) * a1 + lam * a2) := Rat.sub_eq_add_neg _ _
+      _ = ((1 - lam) * 1 + lam * 1) + (-((1 - lam) * a1) + -(lam * a2)) := by
+            rw [Rat.neg_add, ← hsplit]
+      _ = (1 - lam) * 1 + (lam * 1 + (-((1 - lam) * a1) + -(lam * a2))) :=
+            Rat.add_assoc _ _ _
+      _ = (1 - lam) * 1 + ((lam * 1 + -((1 - lam) * a1)) + -(lam * a2)) := by
+            rw [← Rat.add_assoc (lam * 1)]
+      _ = (1 - lam) * 1 + ((-((1 - lam) * a1) + lam * 1) + -(lam * a2)) := by
+            rw [Rat.add_comm (lam * 1) (-((1 - lam) * a1))]
+      _ = (1 - lam) * 1 + (-((1 - lam) * a1) + (lam * 1 + -(lam * a2))) := by
+            rw [Rat.add_assoc (-((1 - lam) * a1))]
+      _ = ((1 - lam) * 1 + -((1 - lam) * a1)) + (lam * 1 + -(lam * a2)) := by
+            rw [← Rat.add_assoc]
+      _ = (1 - lam) * (1 - a1) + lam * (1 - a2) := by rw [hL, hR]
+  rw [h1, Rat.add_mul, Rat.add_mul]
+  rw [Rat.mul_add, Rat.mul_add]
+  rw [Rat.mul_assoc, Rat.mul_assoc, Rat.mul_assoc, Rat.mul_assoc]
+  rw [Rat.add_assoc ((1 - lam) * ((1 - a1) * L))]
+  rw [Rat.add_assoc ((1 - lam) * ((1 - a1) * L))]
+  congr 1
+  rw [← Rat.add_assoc (lam * ((1 - a2) * L)), Rat.add_comm (lam * ((1 - a2) * L)) ((1 - lam) * (a1 * Q))]
+  rw [Rat.add_assoc]
+
+theorem fgwLoss_affine_alpha {n m : Nat}
+    (a1 a2 lam : Rat)
+    (C1 : Fin n → Fin n → Rat) (C2 : Fin m → Fin m → Rat)
+    (M T : Fin n → Fin m → Rat) :
+    fgwLoss n m ((1 - lam) * a1 + lam * a2) C1 C2 M T =
+    (1 - lam) * fgwLoss n m a1 C1 C2 M T + lam * fgwLoss n m a2 C1 C2 M T := by
+  unfold fgwLoss
+  exact rat_fgw_affine_identity a1 a2 lam (transportCost n m T M) (gwLoss n m C1 C2 T)
+
+theorem fgwLoss_convex_alpha {n m : Nat}
+    (a1 a2 lam : Rat)
+    (C1 : Fin n → Fin n → Rat) (C2 : Fin m → Fin m → Rat)
+    (M T : Fin n → Fin m → Rat) :
+    fgwLoss n m ((1 - lam) * a1 + lam * a2) C1 C2 M T ≤
+    (1 - lam) * fgwLoss n m a1 C1 C2 M T + lam * fgwLoss n m a2 C1 C2 M T := by
+  rw [fgwLoss_affine_alpha]
+  exact Rat.le_refl
+
+theorem rat_fgw_diff_identity (a1 a2 L Q : Rat) :
+    ((1 - a2) * L + a2 * Q) - ((1 - a1) * L + a1 * Q) =
+    (a2 - a1) * (Q - L) := by
+  have h1 : (1 - a2) * L + a2 * Q = L + a2 * (Q - L) := by
+    rw [Rat.sub_eq_add_neg 1 a2, Rat.add_mul, Rat.one_mul, Rat.neg_mul,
+        Rat.add_assoc, Rat.sub_eq_add_neg Q L, Rat.mul_add, Rat.mul_neg,
+        Rat.add_comm (-(a2 * L)) (a2 * Q)]
+  have h2 : (1 - a1) * L + a1 * Q = L + a1 * (Q - L) := by
+    rw [Rat.sub_eq_add_neg 1 a1, Rat.add_mul, Rat.one_mul, Rat.neg_mul,
+        Rat.add_assoc, Rat.sub_eq_add_neg Q L, Rat.mul_add, Rat.mul_neg,
+        Rat.add_comm (-(a1 * L)) (a1 * Q)]
+  rw [h1, h2]
+  rw [Rat.sub_eq_add_neg (L + a2 * (Q - L)), Rat.neg_add]
+  rw [Rat.add_comm L (a2 * (Q - L)), Rat.add_assoc (a2 * (Q - L)) L]
+  rw [← Rat.add_assoc L (-L), rat_add_neg_cancel, Rat.zero_add]
+  rw [← Rat.neg_mul, ← Rat.add_mul, ← Rat.sub_eq_add_neg]
+
+theorem fgwLoss_diff_alpha {n m : Nat}
+    (a1 a2 : Rat)
+    (C1 : Fin n → Fin n → Rat) (C2 : Fin m → Fin m → Rat)
+    (M T : Fin n → Fin m → Rat) :
+    fgwLoss n m a2 C1 C2 M T - fgwLoss n m a1 C1 C2 M T =
+    (a2 - a1) * (gwLoss n m C1 C2 T - transportCost n m T M) := by
+  unfold fgwLoss
+  exact rat_fgw_diff_identity a1 a2 (transportCost n m T M) (gwLoss n m C1 C2 T)
+
+theorem fgwLoss_mono_alpha {n m : Nat}
+    {a1 a2 : Rat} (ha : a1 ≤ a2)
+    (C1 : Fin n → Fin n → Rat) (C2 : Fin m → Fin m → Rat)
+    (M T : Fin n → Fin m → Rat)
+    (hLQ : transportCost n m T M ≤ gwLoss n m C1 C2 T) :
+    fgwLoss n m a1 C1 C2 M T ≤ fgwLoss n m a2 C1 C2 M T := by
+  apply rat_le_of_sub_nonneg
+  rw [fgwLoss_diff_alpha]
+  exact Rat.mul_nonneg (rat_sub_nonneg_of_le ha) (rat_sub_nonneg_of_le hLQ)
+
+theorem fgwLoss_antitone_alpha {n m : Nat}
+    {a1 a2 : Rat} (ha : a1 ≤ a2)
+    (C1 : Fin n → Fin n → Rat) (C2 : Fin m → Fin m → Rat)
+    (M T : Fin n → Fin m → Rat)
+    (hQL : gwLoss n m C1 C2 T ≤ transportCost n m T M) :
+    fgwLoss n m a2 C1 C2 M T ≤ fgwLoss n m a1 C1 C2 M T := by
+  apply rat_le_of_sub_nonneg
+  have hswap : fgwLoss n m a1 C1 C2 M T - fgwLoss n m a2 C1 C2 M T =
+      (a2 - a1) * (transportCost n m T M - gwLoss n m C1 C2 T) := by
+    rw [fgwLoss_diff_alpha]
+    have h1 : a1 - a2 = -(a2 - a1) := by
+      rw [Rat.sub_eq_add_neg, Rat.sub_eq_add_neg, Rat.neg_add, Rat.neg_neg, Rat.add_comm]
+    have h2 : gwLoss n m C1 C2 T - transportCost n m T M =
+        -(transportCost n m T M - gwLoss n m C1 C2 T) := by
+      rw [Rat.sub_eq_add_neg, Rat.sub_eq_add_neg, Rat.neg_add, Rat.neg_neg, Rat.add_comm]
+    rw [h1, h2, rat_neg_mul_neg]
+  rw [hswap]
+  exact Rat.mul_nonneg (rat_sub_nonneg_of_le ha) (rat_sub_nonneg_of_le hQL)
+
 #print axioms plan_entry_nonneg
 #print axioms transport_cost_nonneg
 #print axioms sinkhorn_row_scale_conserves
@@ -395,5 +692,16 @@ theorem gwLoss_relabeling_invariant {n m : Nat}
 #print axioms sinkhornDiv_symm
 #print axioms transportCost_transpose_symm
 #print axioms gwLoss_relabeling_invariant
+#print axioms gwLoss_nonneg
+#print axioms fgwLoss_nonneg
+#print axioms fgwLoss_alpha_zero
+#print axioms fgwLoss_alpha_one
+#print axioms fgwLoss_swap_symm
+#print axioms fgwLoss_relabeling_invariant
+#print axioms fgwLoss_lower_bound
+#print axioms fgwLoss_affine_alpha
+#print axioms fgwLoss_convex_alpha
+#print axioms fgwLoss_mono_alpha
+#print axioms fgwLoss_antitone_alpha
 
 end ZotSoundness
